@@ -3,7 +3,23 @@ set -euo pipefail
 
 REPO="${MICROCLAW_REPO:-microclaw/microclaw}"
 BIN_NAME="microclaw"
-API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+# MICROCLAW_VERSION=0.31.0 installs that release instead of the latest one
+# (used to go back after `microclaw upgrade --rollback`).
+if [ -n "${MICROCLAW_VERSION:-}" ]; then
+  PINNED_VERSION="${MICROCLAW_VERSION#v}"
+  case "$PINNED_VERSION" in
+    *[!0-9A-Za-z.+-]*|"")
+      printf 'Error: MICROCLAW_VERSION is not a version: %s\n' "$MICROCLAW_VERSION" >&2
+      exit 1
+      ;;
+  esac
+  API_URL="https://api.github.com/repos/${REPO}/releases/tags/v${PINNED_VERSION}"
+  RELEASE_LABEL="release v${PINNED_VERSION}"
+else
+  PINNED_VERSION=""
+  API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+  RELEASE_LABEL="the latest GitHub release"
+fi
 SKIP_RUN="${MICROCLAW_INSTALL_SKIP_RUN:-0}"
 
 log() {
@@ -23,7 +39,15 @@ print_help() {
 Usage: install.sh [--skip-run]
 
 Options:
-  --skip-run   Do not auto-run microclaw after install.
+  --skip-run   Do not run 'microclaw --version' after install.
+
+Environment:
+  MICROCLAW_VERSION       Install this release (for example 1.0.0 or 0.31.0) instead of
+                          the latest one.
+  MICROCLAW_INSTALL_DIR   Directory to install the binary into.
+  MICROCLAW_REPO          GitHub repository to install from (default microclaw/microclaw).
+  GITHUB_TOKEN, GH_TOKEN  Sent to the GitHub API when set (avoids the rate limit that
+                          shared addresses run into: "error: 403").
 EOF
 }
 
@@ -104,10 +128,22 @@ detect_install_dir() {
 }
 
 download_release_json() {
+  # GitHub allows 60 unauthenticated API requests an hour per address, which a
+  # shared address (a cloud server, CI) can use up. A token in GITHUB_TOKEN or
+  # GH_TOKEN is sent when present.
+  local token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
   if need_cmd curl; then
-    curl -fsSL "$API_URL"
+    if [ -n "$token" ]; then
+      curl -fsSL -H "Authorization: Bearer $token" "$API_URL"
+    else
+      curl -fsSL "$API_URL"
+    fi
   elif need_cmd wget; then
-    wget -qO- "$API_URL"
+    if [ -n "$token" ]; then
+      wget -qO- --header="Authorization: Bearer $token" "$API_URL"
+    else
+      wget -qO- "$API_URL"
+    fi
   else
     err "Neither curl nor wget is available"
     exit 1
@@ -238,10 +274,17 @@ main() {
   fi
 
   log "Installing ${BIN_NAME} for ${os}/${arch}..."
-  release_json="$(download_release_json)"
+  if ! release_json="$(download_release_json)"; then
+    err "Could not read ${RELEASE_LABEL} of ${REPO} (${API_URL})."
+    err "If the error above is 403, this address has used up GitHub's hourly limit for requests without a token: wait an hour, or set GITHUB_TOKEN and run again."
+    if [ -n "$PINNED_VERSION" ]; then
+      err "Check that v${PINNED_VERSION} exists: https://github.com/${REPO}/releases"
+    fi
+    exit 1
+  fi
   asset_url="$(extract_asset_url "$release_json" "$os" "$arch" || true)"
   if [ -z "$asset_url" ]; then
-    err "No prebuilt binary found for ${os}/${arch} in the latest GitHub release."
+    err "No prebuilt binary found for ${os}/${arch} in ${RELEASE_LABEL}."
     err "Use a separate install method instead:"
     err "  Homebrew (macOS): brew tap microclaw/tap && brew install microclaw"
     err "  Build from source: https://github.com/${REPO}"
@@ -266,24 +309,27 @@ main() {
     log "Make sure '$HOME/.local/bin' is in PATH."
     log "Example: export PATH=\"\$HOME/.local/bin:\$PATH\""
   fi
-  log "${BIN_NAME}"
   if should_skip_run; then
-    log "Skipping auto-run (--skip-run)."
+    log "Skipping the version check (--skip-run)."
   elif [ "$had_existing_bin" -eq 1 ]; then
-    log "Skipping auto-run (upgrade detected)."
+    log "Upgrade done. If the background service is installed, restart it: ${BIN_NAME} gateway restart"
   elif need_cmd "${BIN_NAME}"; then
-    log "Running: ${BIN_NAME}"
-    if ! "${BIN_NAME}"; then
-      err "Auto-run failed. Try running: ${BIN_NAME}"
+    if ! "${BIN_NAME}" --version; then
+      err "${BIN_NAME} did not start. Try running: ${BIN_NAME} --version"
     fi
+    log ""
+    log "Next: run '${BIN_NAME} setup' to connect a model and a chat channel."
   else
     log "Could not find '${BIN_NAME}' in PATH."
     log "Add this directory to PATH: ${install_dir}"
     if [ "$install_dir" = "$HOME/.local/bin" ]; then
       log "Example: export PATH=\"\$HOME/.local/bin:\$PATH\""
     fi
-    log "Then run: ${install_dir}/${BIN_NAME}"
+    log "Then run: ${install_dir}/${BIN_NAME} setup"
   fi
 }
 
-main "$@"
+# MICROCLAW_INSTALL_SOURCE_ONLY=1 lets a test source this file for its functions.
+if [ "${MICROCLAW_INSTALL_SOURCE_ONLY:-0}" != "1" ]; then
+  main "$@"
+fi

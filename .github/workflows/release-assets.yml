@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag to build/upload assets for (e.g. v0.0.36)'
+        description: 'Existing release tag to build/upload assets for (e.g. v1.0.0)'
         required: true
         type: string
       dry_run:
@@ -35,6 +35,31 @@ jobs:
         with:
           ref: ${{ env.RELEASE_TAG }}
 
+      - name: Check the tag names the packaged version
+        shell: bash
+        run: |
+          # Archive names, the container tags and `microclaw --version` all come from this
+          # version. The Server package is `microclaw-server`; the library is `microclaw`.
+          package_version() {
+            awk '
+              /^\[package\][[:space:]]*$/ { in_package = 1; next }
+              /^\[/ { in_package = 0 }
+              in_package && /^version[[:space:]]*=/ {
+                gsub(/^version[[:space:]]*=[[:space:]]*"|"[[:space:]]*$/, "")
+                print
+                exit
+              }
+            ' "$1"
+          }
+          for manifest in Cargo.toml crates/microclaw/Cargo.toml; do
+            manifest_version="$(package_version "${manifest}")"
+            if [[ "v${manifest_version}" != "${RELEASE_TAG}" ]]; then
+              echo "::error::${manifest} is at ${manifest_version:-an unreadable version}, but the release tag is ${RELEASE_TAG}" >&2
+              exit 1
+            fi
+          done
+          echo "Release tag ${RELEASE_TAG} matches the Server and library manifests."
+
       - name: Ensure CI succeeded for tag commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -43,7 +68,11 @@ jobs:
           # rather than failing a healthy release before CI can finish.
           CI_WAIT_TIMEOUT_SECONDS: "3600"
           CI_WAIT_INTERVAL_SECONDS: "30"
-          REQUIRED_CI_JOBS_JSON: '["Web And Docs Build (node 22)","Web And Docs Build (node 24)","Docker Build","Security Audit","Rust (ubuntu-latest)","Rust (macos-latest)","Stability Smoke"]'
+          # Windows is a release target and the library is published from the same tag, so
+          # their jobs gate the release too. Keep this list in step with
+          # scripts/release_finalize.sh.
+          # macOS is checked and built locally (scripts/release_macos_local.sh).
+          REQUIRED_CI_JOBS_JSON: '["Web And Docs Build (node 22)","Web And Docs Build (node 24)","Docker Build","Security Audit","Rust (ubuntu-latest)","Rust (windows-latest)","Library API","Stability Smoke"]'
         shell: bash
         run: |
           TARGET_SHA="$(git rev-parse HEAD)"
@@ -142,34 +171,23 @@ jobs:
         target:
           - label: linux-x86_64
             # Pinned: the binaries link against the runner's glibc, and the
-            # documented floor is glibc 2.39 (Ubuntu 24.04). ubuntu-latest
-            # moved to a newer image and raised it to 2.43.
-            os: ubuntu-24.04
+            # documented floor is glibc 2.35 (Ubuntu 22.04; Debian 12 has
+            # 2.36). Until 1.4.1 they were built on Ubuntu 24.04 and needed
+            # 2.39, which left out Debian 12.
+            os: ubuntu-22.04
             bin: microclaw
             target_triple: x86_64-unknown-linux-gnu
             asset_triple: x86_64-linux-gnu
             archive_ext: tar.gz
           - label: linux-arm64
-            os: ubuntu-24.04-arm
+            os: ubuntu-22.04-arm
             bin: microclaw
             target_triple: aarch64-unknown-linux-gnu
             asset_triple: aarch64-linux-gnu
             archive_ext: tar.gz
-          - label: macos-x86_64
-            # Cross-compiled on Apple Silicon: the Intel runners are the
-            # slowest and most queued, and doubled the release time.
-            os: macos-15
-            cross: true
-            bin: microclaw
-            target_triple: x86_64-apple-darwin
-            asset_triple: x86_64-apple-darwin
-            archive_ext: tar.gz
-          - label: macos-arm64
-            os: macos-15
-            bin: microclaw
-            target_triple: aarch64-apple-darwin
-            asset_triple: aarch64-apple-darwin
-            archive_ext: tar.gz
+          # The two macOS archives are built and uploaded locally by
+          # scripts/release_macos_local.sh (GitHub's macOS runners were rarely
+          # available); it also adds them to SHA256SUMS.txt.
           - label: windows-x86_64
             os: windows-latest
             bin: microclaw.exe
@@ -217,13 +235,13 @@ jobs:
           if [ "${{ matrix.target.cross }}" = "true" ]; then
             TARGET_ARGS=(--target "${{ matrix.target.target_triple }}")
           fi
-          cargo build --release "${TARGET_ARGS[@]}"
-          # MicroClaw Code ships as its own archive (mccode-<version>-<target>).
-          cargo build --release -p microclaw-code "${TARGET_ARGS[@]}"
+          # The Server is the root package `microclaw-server`; its only binary is
+          # `microclaw`. The library crate is not built on its own here.
+          cargo build --release --locked -p microclaw-server --bin microclaw "${TARGET_ARGS[@]}"
           if [ "${{ matrix.target.cross }}" = "true" ]; then
             # Packaging reads target/release.
             mkdir -p target/release
-            for bin in microclaw mccode; do
+            for bin in microclaw; do
               if [ -f "target/${{ matrix.target.target_triple }}/release/$bin" ]; then
                 cp "target/${{ matrix.target.target_triple }}/release/$bin" target/release/
               fi
@@ -234,7 +252,7 @@ jobs:
         if: matrix.target.cross
         shell: bash
         run: |
-          for bin in target/release/microclaw target/release/mccode; do
+          for bin in target/release/microclaw; do
             [ -f "$bin" ] || continue
             archs="$(lipo -archs "$bin")"
             echo "$bin: $archs"
@@ -254,9 +272,9 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          # Release binaries must run on glibc 2.39 (Ubuntu 24.04, Debian 13).
-          floor="2.39"
-          for bin in target/release/microclaw target/release/mccode; do
+          # Release binaries must run on glibc 2.35 (Ubuntu 22.04, Debian 12).
+          floor="2.35"
+          for bin in target/release/microclaw; do
             [ -f "$bin" ] || continue
             needed="$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n1)"
             echo "$bin needs glibc ${needed}"
@@ -266,6 +284,29 @@ jobs:
             fi
           done
 
+      - name: Smoke the release binary
+        # The cross-compiled Intel macOS binary is smoke-run under Rosetta above.
+        if: ${{ !matrix.target.cross }}
+        shell: bash
+        run: |
+          bin="target/release/${{ matrix.target.bin }}"
+          reported="$("$bin" --version)"
+          echo "$reported"
+          if [[ "$reported" != *"${RELEASE_TAG#v}"* ]]; then
+            echo "::error::$bin reports '$reported', expected version ${RELEASE_TAG#v}" >&2
+            exit 1
+          fi
+          # `doctor` exits 2 when a check fails, which is expected on a runner without a
+          # configuration. The smoke test is that it runs and prints a well-formed report.
+          status=0
+          "$bin" doctor --json > doctor.json || status=$?
+          if [[ "$status" -ne 0 && "$status" -ne 2 ]]; then
+            echo "::error::$bin doctor --json exited with $status" >&2
+            exit 1
+          fi
+          jq -e 'type == "object"' doctor.json >/dev/null
+          rm -f doctor.json
+
       - name: Package archive (Unix)
         if: matrix.target.archive_ext == 'tar.gz'
         shell: bash
@@ -274,9 +315,6 @@ jobs:
           ASSET_NAME="microclaw-${RELEASE_VERSION}-${{ matrix.target.asset_triple }}.tar.gz"
           tar -czf "$ASSET_NAME" -C target/release "${{ matrix.target.bin }}"
           echo "ASSET_NAME=$ASSET_NAME" >> "$GITHUB_ENV"
-          MCCODE_ASSET="mccode-${RELEASE_VERSION}-${{ matrix.target.asset_triple }}.tar.gz"
-          tar -czf "$MCCODE_ASSET" -C target/release mccode
-          echo "MCCODE_ASSET=$MCCODE_ASSET" >> "$GITHUB_ENV"
 
       - name: Package archive (Windows)
         if: matrix.target.archive_ext == 'zip'
@@ -286,22 +324,12 @@ jobs:
           $assetName = "microclaw-${releaseVersion}-${{ matrix.target.asset_triple }}.zip"
           Compress-Archive -Path "target/release/${{ matrix.target.bin }}" -DestinationPath $assetName -Force
           "ASSET_NAME=$assetName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          $mccodeAsset = "mccode-${releaseVersion}-${{ matrix.target.asset_triple }}.zip"
-          Compress-Archive -Path "target/release/mccode.exe" -DestinationPath $mccodeAsset -Force
-          "MCCODE_ASSET=$mccodeAsset" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target.label }}-${{ matrix.flavor }}
           path: ${{ env.ASSET_NAME }}
-          if-no-files-found: error
-
-      - name: Upload MicroClaw Code artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.target.label }}-mccode
-          path: ${{ env.MCCODE_ASSET }}
           if-no-files-found: error
 
   build-container:
@@ -541,12 +569,6 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Download macOS Server artifacts
-        uses: actions/download-artifact@v8
-        with:
-          pattern: macos-*
-          path: dist
-          merge-multiple: true
 
       - name: Download Windows Server artifacts
         uses: actions/download-artifact@v8
@@ -570,28 +592,38 @@ jobs:
         shell: bash
         run: |
           cd dist
-          shasum -a 256 * > SHA256SUMS.txt
+          shasum -a 256 -- * > SHA256SUMS.txt
 
       - name: Ensure release exists
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           PREV_TAG="$(git tag --list 'v*' --sort=-version:refname | awk -v current="${RELEASE_TAG}" '$0 != current { print; exit }')"
-          if [[ -n "${PREV_TAG}" ]]; then
-            echo "Generating release notes from range: ${PREV_TAG}..${RELEASE_TAG}"
-          else
-            echo "Generating release notes without a previous tag (first release or missing tags)"
-          fi
 
+          # The release notes are the CHANGELOG.md section of this version. Only a tag
+          # whose changelog has no such section falls back to GitHub's generated notes.
           NOTES_FILE="$(mktemp)"
-          GENERATE_ARGS=(
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes"
-            -f "tag_name=${RELEASE_TAG}"
-          )
-          if [[ -n "${PREV_TAG}" ]]; then
-            GENERATE_ARGS+=(-f "previous_tag_name=${PREV_TAG}")
+          if scripts/release_notes.sh "${RELEASE_TAG}" > "${NOTES_FILE}"; then
+            echo "Release notes taken from CHANGELOG.md."
+            if [[ -n "${PREV_TAG}" ]]; then
+              printf '\n**Full changelog**: https://github.com/%s/compare/%s...%s\n' \
+                "${GITHUB_REPOSITORY}" "${PREV_TAG}" "${RELEASE_TAG}" >> "${NOTES_FILE}"
+            fi
+          else
+            if [[ -n "${PREV_TAG}" ]]; then
+              echo "Generating release notes from range: ${PREV_TAG}..${RELEASE_TAG}"
+            else
+              echo "Generating release notes without a previous tag (first release or missing tags)"
+            fi
+            GENERATE_ARGS=(
+              gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes"
+              -f "tag_name=${RELEASE_TAG}"
+            )
+            if [[ -n "${PREV_TAG}" ]]; then
+              GENERATE_ARGS+=(-f "previous_tag_name=${PREV_TAG}")
+            fi
+            "${GENERATE_ARGS[@]}" --jq '.body' > "${NOTES_FILE}"
           fi
-          "${GENERATE_ARGS[@]}" --jq '.body' > "${NOTES_FILE}"
 
           # Tags with a pre-release suffix (v0.3.0-rc.1, v1.0.0-beta.2, ...)
           # are published as GitHub prereleases so they never show as "latest".

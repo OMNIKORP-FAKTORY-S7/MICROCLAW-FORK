@@ -10,20 +10,20 @@ Use this when you want CI jobs, webhook handlers, or cron scripts to trigger Mic
 
 ## Endpoints
 
-- `POST /hooks/agent`
-- `POST /api/hooks/agent` (alias)
-- `POST /hooks/wake`
-- `POST /api/hooks/wake` (alias)
+- `POST /api/v1/hooks/agent`
+- `POST /api/v1/hooks/wake`
 
 ## Hook Authentication
 
-`/hooks/*` endpoints use a dedicated token from `channels.web.hooks_token`.
+`/api/v1/hooks/*` endpoints use a dedicated token from `channels.web.hooks_token`.
 
 Accepted auth headers:
 
 - `Authorization: Bearer <token>` (recommended)
 - `x-openclaw-token: <token>`
 - `x-microclaw-hook-token: <token>`
+
+The unversioned paths `/hooks/agent` and `/hooks/wake` (and `/api/hooks/*`) from 0.31 answer `410 Gone` and name `/api/v1`.
 
 ## Configuration
 
@@ -40,9 +40,9 @@ channels:
 
 - By default, request `sessionKey` is blocked (`hooks_allow_request_session_key: false`).
 - If enabled, `hooks_allowed_session_key_prefixes` can restrict allowed values.
-- If request `sessionKey` is missing, MicroClaw uses `hooks_default_session_key`.
+- If request `sessionKey` is missing, MicroClaw uses `hooks_default_session_key` (default `hook:ingress`).
 
-## `POST /hooks/agent`
+## `POST /api/v1/hooks/agent`
 
 OpenClaw-style payload shape is supported:
 
@@ -57,12 +57,12 @@ OpenClaw-style payload shape is supported:
 Behavior:
 
 - `message` is required.
-- `name` is optional and used as sender fallback.
+- `senderName` is optional; `name` is used as the sender when it is absent.
 - accepted requests start an async run and return `run_id`.
 
-Use `GET /api/stream?run_id=<id>` to consume events.
+Use `GET /api/v1/runs/<id>/events` to consume events. That route is an operator route: it does not accept the hook token. A run started by a hook belongs to the hook actor, so reading it needs an API key (or session) with the `operator.admin` scope.
 
-## `POST /hooks/wake`
+## `POST /api/v1/hooks/wake`
 
 Payload:
 
@@ -73,22 +73,24 @@ Payload:
 }
 ```
 
-- `text` is required.
+- `text` is required. It is stored as `System event: <text>`.
+- `sessionKey` and `senderName` are optional (sender default `webhook-system`).
 - `mode` is optional:
   - `now` (default): starts async run immediately.
-  - `next-heartbeat`: queues a system-event message only.
+  - `next-heartbeat`: only stores the system-event message in the session; no run starts, and the next turn in that session sees it.
+  - any other value: `400`.
 
 ## Examples
 
 ```bash
-curl -sS http://127.0.0.1:10961/hooks/agent \
+curl -sS http://127.0.0.1:10961/api/v1/hooks/agent \
   -H "Authorization: Bearer $MICROCLAW_HOOKS_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"message":"Summarize inbox","name":"Email"}'
 ```
 
 ```bash
-curl -sS http://127.0.0.1:10961/hooks/wake \
+curl -sS http://127.0.0.1:10961/api/v1/hooks/wake \
   -H "Authorization: Bearer $MICROCLAW_HOOKS_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"text":"New email received","mode":"next-heartbeat"}'
@@ -98,5 +100,6 @@ curl -sS http://127.0.0.1:10961/hooks/wake \
 
 - `401 unauthorized`: missing or invalid hook token.
 - `503 hooks token is not configured`: set `channels.web.hooks_token`.
-- `400 sessionKey override is disabled`: request passed `sessionKey` while overrides are off.
-- `400 sessionKey is not allowed by configured prefixes`: request key failed prefix policy.
+- `400 session key override is disabled`: request passed `sessionKey` while overrides are off.
+- `400 session key is not allowed by configured prefixes`: request key failed prefix policy.
+- `410 Gone`: the request went to an unversioned path (`/hooks/agent`, `/api/hooks/agent`, …); use `/api/v1/hooks/*`.

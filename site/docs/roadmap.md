@@ -10,33 +10,32 @@ MicroClaw develops around a small set of durable priorities instead of promising
 
 ## Current baseline
 
-MicroClaw ships three products on one execution model. MicroClaw Server is the supported cross-platform, deployable Agent Runtime. MicroClaw Code (`mccode`, preview) is the terminal coding agent, with a themeable full-screen or inline TUI, layered settings with permission rules and hooks, editor integration over ACP, an MCP server and hand-off to a paired Server. `microclaw-sdk` embeds the same Agent Engine in other Rust applications.
+MicroClaw ships two products on one execution model. MicroClaw Server is the deployable Agent Runtime for macOS, Linux and Windows, with five channels: Telegram, Discord, Slack, the built-in Web console and a generic webhook channel. The `microclaw` crate (MicroClaw SDK) embeds the same Agent Engine in other Rust applications; it is the one published crate and has followed semantic versioning since 1.0.0. The current release is 1.8.1.
+
+Removed along the way, so that work goes into these two products: MicroClaw Code (`mccode`) and its desktop app (shipped 0.20 to 0.31, removed before 1.0.0), the Matrix channel and the `microclaw-full` build (0.28.0), the Weixin and IRC channels (1.1.1), and the Feishu / Lark channel (1.8.0). The generic webhook channel is the way to connect a platform that has no built-in adapter.
 
 ## Active priorities
 
-- Use MicroClaw Code 0.26 (themes, queue and steer, layered settings,
-  permission rules, hooks, approvals in chat) with real models and fix what
-  that finds; grow `mccode eval` with longer sessions and cases replayed from
-  this repository's bug-fix history, so token use can be measured.
-- Finish the 0.25 gaps: background a running command, rewind the
-  conversation as well as the files, a sub-agent role model, and model prices
-  for cost display.
-- Reach more people: a VS Code integration over ACP and Windows on ARM
-  builds.
-- Close the Windows gap: an OS sandbox for shell commands on Windows
-  (today Windows asks before every command).
-- Keep Server and Code on one provider-neutral Agent Engine, with Code
-  reaching it only through `microclaw-sdk`.
+- Keep the SDK a stable way to embed the engine: a semver-checked public
+  API, documented feature presets, and the workspace features built for coding
+  hosts (workspace tools, checkpoints, tool gate, local OS sandbox,
+  token-based compaction).
 - Preserve Server support, channels, APIs, scheduling, Web management,
   security boundaries, and recovery on macOS, Linux, and Windows.
+- Drive external coding agents from chat (ACP sub-agents in their own git
+  worktrees, with approvals, steering and merge). The first parts shipped in
+  1.5 to 1.7; it is still the active plan in `docs/roadmap`.
+- Close the Windows gap: there is no OS sandbox for shell commands on Windows
+  yet.
+- Keep Server and SDK applications on one provider-neutral Agent Engine.
 
 ## Design constraints
 
 MicroClaw does not pursue channel count for its own sake, require a vector database as a core dependency, or allow extensions to bypass runtime governance. New work should strengthen the shared runtime rather than introduce channel-specific agent loops.
 
-The current plan is
-[next-plan-2026-11-cn.md](https://github.com/microclaw/microclaw/blob/main/docs/roadmap/next-plan-2026-11-cn.md);
-the [MicroClaw Code proposal](https://github.com/microclaw/microclaw/blob/main/docs/roadmap/microclaw-code-proposal-cn.md)
-explains the product line.
-Shipped behavior is documented in the [MicroClaw Code guide](./code), main guides, and
+Release plans and delivery records, each marked active, delivered or
+superseded, are indexed in
+[docs/roadmap](https://github.com/microclaw/microclaw/blob/main/docs/roadmap/README.md).
+Shipped behavior is documented in the main guides, the
+[changelog](https://github.com/microclaw/microclaw/blob/main/CHANGELOG.md) and the
 [release notes](https://github.com/microclaw/microclaw/releases).

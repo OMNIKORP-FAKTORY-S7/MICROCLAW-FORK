@@ -4,9 +4,9 @@
 
 - Symptom: `401 unauthorized`
   - Check `Authorization: Bearer <api-key-or-legacy-token>` or `mc_session` cookie.
-  - Verify key scopes via `GET /api/auth/api_keys`.
+  - Verify key scopes via `GET /api/v1/auth/api_keys`.
 - Symptom: unsure whether deployment config is safe
-  - Run `GET /api/config/self_check` and inspect `risk_level` + `warnings`.
+  - Run `GET /api/v1/config/self_check` and inspect `risk_level` + `warnings`.
   - Fix high-severity items first (`severity: high`).
 
 - Symptom: login throttled
@@ -23,8 +23,8 @@ If a hook times out or crashes, runtime skips the hook and continues.
 
 ## Session Fork Issues
 
-- Inspect tree: `GET /api/sessions/tree`
-- Create branch: `POST /api/sessions/fork`
+- Inspect tree: `GET /api/v1/sessions/tree`
+- Create branch: `POST /api/v1/sessions/fork`
 - Deleting parent session does not cascade to children.
 
 ## ACP Subagent Runtime
@@ -53,7 +53,7 @@ If a hook times out or crashes, runtime skips the hook and continues.
 
 - Symptom: Mission Control / OpenClaw operator cannot connect
   - The compatibility bridge is served from `GET /` with WebSocket upgrade, not `/ws`.
-  - Verify the web listener first: `GET /api/health`.
+  - Verify the web listener first: `GET /api/v1/health`.
   - Check service state: `microclaw gateway status --json --deep`
 
 - Symptom: local gateway RPC returns unauthorized
@@ -87,10 +87,9 @@ MICROCLAW_GATEWAY_TOKEN=... microclaw gateway call sessions.send \
 
 ## Metrics Issues
 
-- Check snapshot: `GET /api/metrics`
-- Check history: `GET /api/metrics/history?minutes=60`
-- If OTLP is enabled, verify `channels.observability.otlp_endpoint` is reachable.
-- If points are missing under burst traffic, raise `otlp_queue_capacity` and review retry settings.
+- Check snapshot: `GET /api/v1/metrics`
+- Check history: `GET /api/v1/metrics/history?minutes=60`
+- If OTLP is enabled, verify `observability.otlp_endpoint` (top-level `observability` section) is reachable.
 
 If history is empty, generate traffic first and re-check.
 
@@ -100,7 +99,7 @@ MCP reliability counters (snapshot/summary):
 - `mcp_circuit_open_rejections`
 
 These counters are also persisted to `metrics_history` and available in
-`GET /api/metrics/history`.
+`GET /api/v1/metrics/history`.
 
 ## Stability Gate
 
@@ -114,7 +113,7 @@ These counters are also persisted to `metrics_history` and available in
 
 ## SLO Alerts
 
-- Query SLO summary: `GET /api/metrics/summary`
+- Query SLO summary: `GET /api/v1/metrics/summary`
 - Request success burn alert: `slo.request_success_rate.value < 0.99`
 - Latency burn alert: `slo.e2e_latency_p95_ms.value > 10000`
 - Tool reliability burn alert: `slo.tool_reliability.value < 0.97`
@@ -144,8 +143,11 @@ When any burn alert is active:
 - MCP per-server override remains supported in `mcp.json` and `mcp.d/*.json`:
   - `mcpServers.<name>.request_timeout_secs`
 
+- Cap on a model-chosen bash `timeout_secs`: `max_bash_timeout_secs` (default 600; a configured bash timeout above it is kept)
+- Model HTTP calls: `llm_connect_timeout_secs` (30), `llm_stream_idle_timeout_secs` (180, no data on a stream), `llm_request_timeout_secs` (600, non-streaming call); `0` = no limit. A timed-out call ends with a retryable provider error.
+
 Precedence:
-- Tools: input `timeout_secs` > `tool_timeout_overrides` > `default_tool_timeout_secs`
+- Tools: input `timeout_secs` (bash: at most `max_bash_timeout_secs`) > `tool_timeout_overrides` > `default_tool_timeout_secs`
 - MCP: server `request_timeout_secs` > `default_mcp_request_timeout_secs`
 
 Example config:
@@ -285,71 +287,50 @@ Example fragment:
 }
 ```
 
-Reference template: repository file `mcp.hapi-bridge.example.json`.
 Step-by-step guide: `docs/operations/hapi-bridge.md`.
 
-## Memory MCP Backend (Optional)
+## Memory store (SQLite or Postgres)
 
-If any configured MCP server exposes both `memory_query` and `memory_upsert`, MicroClaw enables MCP-first structured-memory operations:
+Long-term memory (memories, memory documents, knowledge graph, dreams,
+agenda, proactive logs, identity links) lives in the memory store chosen by
+`memory.backend` (`sqlite` default, or `postgres` with `memory.postgres.url`,
+`env:NAME` allowed). See `site/docs/memory.md`.
 
-- prompt-time structured-memory reads/searches
-- explicit `remember ...` fast path writes
-- reflector insert/update/supersede/touch flows
-- structured memory tool operations (`structured_memory_search/update/delete`)
-- knowledge graph tool operations (`knowledge_graph_query/add`) continue to use local SQLite knowledge graph storage
+Checks:
 
-Structured-memory prompt injection is layered:
-- L0 identity (`PROFILE`) slice from `memory_token_budget`
-- L1 essential high-confidence slice
-- L2 query-relevant fill
-- L3 deep recall via tool calls (not auto-injected)
+- `microclaw doctor`: `storage.memory_store` passes with "postgres reachable,
+  N memories, pgvector X"; warns when pgvector is missing (keyword recall
+  only); fails with the connection error when unreachable.
+- `/memory status` in a chat: backend, reachable, failure counts, queued writes.
+- `GET /api/v1/health` → `memory_backend`: `backend`, `ok`,
+  `consecutive_failures`, `total_failures`, `last_error`, `last_success_ts`,
+  `last_failure_ts`, `queued_writes`, `reflector_paused`.
+- Web console config check: warning `memory_store_unavailable`.
 
-Fallback policy:
+When Postgres is down:
 
-- on MCP call failure, timeout, or invalid/unknown response shape, MicroClaw falls back to built-in SQLite memory automatically
-- fallback is per operation (best-effort), so one MCP failure does not disable memory for the whole runtime
-- fallback reasons are classified and surfaced as stable categories in health state, for example `timeout`, `transport`, `invalid_payload`, or `unsupported_operation`
+- startup continues; the tables are created on the first good connection;
+- recall is skipped per turn (warning in the log), replies go on;
+- new memories wait in the local `memory_write_queue` and are replayed in
+  order by the watchdog (every 60 s) once the store answers; a `memory_store`
+  alert goes to the control chat meanwhile (the upkeep also runs with
+  `alerts.enabled: false`);
+- after 3 consecutive failures the reflector pauses its writes
+  (`reflector_paused: true`).
 
-Operational checks:
+Moving data:
 
-- confirm startup logs include `Memory MCP backend enabled via server '<name>'`
-- confirm startup health probe does not log `memory MCP startup probe failed`; if it does, MicroClaw keeps the external provider attached but serves operations via SQLite fallback as needed
-- verify server tool list includes exact names `memory_query` and `memory_upsert`
-- inspect `/api/health` or config self-check output for `memory_backend` health:
-  - `startup_probe_ok=false` means the provider was discovered but failed the initial `memory_query(list)` probe
-  - high `consecutive_primary_failures` or `total_fallbacks` means the runtime is degrading to SQLite frequently
-  - `last_fallback_reason` records the most recent classified fallback reason
-- if semantic retrieval quality drops while MCP is enabled, note that local `sqlite-vec` KNN ranking is skipped for MCP-backed rows
-
-Consistency model:
-
-- fallback is evaluated per operation, not per runtime: a failed MCP read/write can fall back to SQLite even while later operations retry the external provider
-- this prioritizes availability over strict cross-store consistency; short-lived divergence between SQLite and the external memory store is therefore possible
-- explicit memory reads/writes and tool calls continue through SQLite fallback when the external provider is unhealthy
-- background reflector writes are paused when startup probe fails or repeated primary-provider failures indicate the external provider is unhealthy; this limits silent divergence from bulk background writes
-- after the external provider recovers, new operations go back to MCP-first behavior, but data written only through SQLite fallback is not automatically backfilled into the external store
-
-Minimal MCP config example (memory MCP server + local filesystem):
-
-```json
-{
-  "defaultProtocolVersion": "2024-11-05",
-  "mcpServers": {
-    "filesystem": {
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]
-    },
-    "memory": {
-      "transport": "streamable_http",
-      "endpoint": "http://127.0.0.1:8090/mcp",
-      "headers": {
-        "Authorization": "Bearer REPLACE_ME"
-      },
-      "request_timeout_secs": 60
-    }
-  }
-}
+```sh
+microclaw memory migrate --to postgres --dry-run
+microclaw memory migrate --to postgres [--url postgres://…] [--json]
+microclaw memory migrate --to sqlite
 ```
 
-The `memory` server must expose MCP tools named exactly `memory_query` and `memory_upsert`.
+The copy matches rows by id (repeatable, nothing deleted from the source),
+resets the Postgres id sequences, then compares row counts and a sample of 50
+memories; exit status 1 on a mismatch. Vectors are not copied: switch
+`memory.backend`, restart, run `microclaw reembed`. Stop MicroClaw first, or
+run the copy again right before switching.
+
+The MCP memory backend (`memory_query` / `memory_upsert`) was removed in 1.4;
+such servers are now ordinary MCP tools.

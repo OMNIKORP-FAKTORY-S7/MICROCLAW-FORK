@@ -22,7 +22,7 @@
 
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "microclaw";
-  version = "0.30.0";
+  version = "1.8.3";
 
   __structuredAttrs = true;
 
@@ -37,11 +37,10 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # this one hash.
   cargoHash = "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=";
 
-  # Only the Server binary is packaged; MicroClaw Code (mccode) ships as its
-  # own release archive and Homebrew formula.
+  # Only the Server binary is packaged.
   cargoBuildFlags = [
     "--package"
-    "microclaw"
+    "microclaw-server"
   ];
 
   npmDeps = fetchNpmDeps {
@@ -84,7 +83,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   passthru.updateScript = nix-update-script { };
 
   meta = {
-    description = "Multi-channel agent runtime for Telegram, Discord, Slack, Feishu, and Web";
+    description = "Multi-channel agent runtime for Telegram, Discord, Slack, and Web";
     homepage = "https://github.com/microclaw/microclaw";
     changelog = "https://github.com/microclaw/microclaw/releases/tag/v${finalAttrs.version}";
     license = lib.licenses.mit;

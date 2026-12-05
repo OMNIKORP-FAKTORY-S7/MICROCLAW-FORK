@@ -33,13 +33,12 @@ cp mcp.peekaboo.example.json <data_dir>/mcp.d/peekaboo.json
 - `stdio`
 - `streamable_http`
 
-The default protocol version is `2025-11-05` and can be overridden globally or per server. SSE-only servers require a protocol bridge.
+The protocol version is negotiated during initialize; when unset, the MCP client library's default is used. It can be set for all servers (`defaultProtocolVersion`) or per server (`protocol_version`). SSE-only servers require a protocol bridge.
 
 Minimal example:
 
 ```json
 {
-  "defaultProtocolVersion": "2025-11-05",
   "mcpServers": {
     "filesystem": {
       "transport": "stdio",
@@ -120,6 +119,5 @@ For production, replace `latest` with a reviewed version. Browser automation act
 - macOS desktop automation: [`mcp.peekaboo.example.json`](../../mcp.peekaboo.example.json)
 - Windows desktop automation: [`mcp.windows.desktop.example.json`](../../mcp.windows.desktop.example.json)
 - HAPI sidecar operations: [HAPI bridge](../operations/hapi-bridge.md)
-- Weixin native integration: [Weixin](../operations/weixin.md)
 
 The ongoing SDK evaluation is documented in [MCP SDK evaluation](../mcp-sdk-evaluation.md).

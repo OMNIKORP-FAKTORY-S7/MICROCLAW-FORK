@@ -184,7 +184,7 @@ pub(crate) async fn api_send(
     {
         info!(
             target: "web",
-            endpoint = "/api/send",
+            endpoint = "/api/v1/chat",
             session_key = %session_key,
             status = status.as_u16(),
             reason = %msg,
@@ -204,7 +204,7 @@ pub(crate) async fn api_send(
         .await;
     info!(
         target: "web",
-        endpoint = "/api/send",
+        endpoint = "/api/v1/chat",
         session_key = %session_key,
         ok = result.is_ok(),
         latency_ms = start.elapsed().as_millis(),
@@ -224,6 +224,26 @@ pub(crate) async fn send_and_store_response(
         .await;
     let _guard = lock.lock().await;
     send_and_store_response_with_events(state, body, None).await
+}
+
+/// A web chat without its own timezone takes the browser's, unless it is
+/// the server's anyway. `/timezone` changes it later; the browser never
+/// overrides a timezone the chat already has.
+async fn adopt_browser_timezone(state: &WebState, chat_id: i64, timezone: &str) {
+    use microclaw::engine::chat_timezone::{chat_timezone, normalize_timezone, set_chat_timezone};
+    let Some(tz) = normalize_timezone(timezone) else {
+        return;
+    };
+    if tz == state.app_state.config.timezone {
+        return;
+    }
+    let _ = call_blocking(state.app_state.db.clone(), move |db| {
+        if chat_timezone(db, chat_id).is_none() {
+            let _ = set_chat_timezone(db, chat_id, Some(&tz));
+        }
+        Ok(())
+    })
+    .await;
 }
 
 pub(crate) async fn send_and_store_response_with_events(
@@ -253,6 +273,13 @@ pub(crate) async fn send_and_store_response_with_events(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
+    if let Some(tz) = body.timezone.as_deref() {
+        adopt_browser_timezone(&state, chat_id, tz).await;
+    }
+    // Opt-in in-run approvals: while this guard lives, a gated tool call
+    // waits for `POST /api/v1/approvals/:id` instead of ending the run.
+    let _approval_broker = (body.interactive_approvals == Some(true) && event_tx.is_some())
+        .then(|| microclaw::engine::approval_broker::register("web", chat_id));
     let sender_name = body
         .sender_name
         .as_deref()
@@ -314,15 +341,43 @@ pub(crate) async fn send_and_store_response_with_events(
         chat_id,
         chat_type: "web",
     };
+    let usage_watermark =
+        microclaw::engine::budget::usage_watermark(state.app_state.db.clone()).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
-    let saw_send_message_tool = Arc::new(AtomicBool::new(false));
-    let saw_send_message_tool_forward = saw_send_message_tool.clone();
+    // The text `send_message` delivered in this run: a final reply that
+    // only repeats it is not stored a second time.
+    let sent_texts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sent_texts_forward = sent_texts.clone();
     let state_for_events = state.clone();
     let upstream_event_tx = event_tx.cloned();
     let forward_task = tokio::spawn(async move {
+        let mut pending_sends = std::collections::HashMap::<String, String>::new();
         while let Some(evt) = rx.recv().await {
-            if matches!(&evt, AgentEvent::ToolStart { name, .. } if name == "send_message") {
-                saw_send_message_tool_forward.store(true, Ordering::SeqCst);
+            match &evt {
+                AgentEvent::ToolStart {
+                    call_id,
+                    name,
+                    input,
+                    ..
+                } if name == "send_message" => {
+                    if let Some(text) = input.get("text").and_then(|v| v.as_str()) {
+                        if !text.trim().is_empty() {
+                            pending_sends.insert(call_id.clone(), text.to_string());
+                        }
+                    }
+                }
+                AgentEvent::ToolResult {
+                    call_id, is_error, ..
+                } => {
+                    if let Some(text) = pending_sends.remove(call_id) {
+                        if !*is_error {
+                            if let Ok(mut sent) = sent_texts_forward.lock() {
+                                sent.push(text);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
             if let Some(tx) = &upstream_event_tx {
                 let _ = tx.send(evt);
@@ -350,12 +405,15 @@ pub(crate) async fn send_and_store_response_with_events(
         m.llm_output_tokens += (after.output_tokens - before.output_tokens).max(0);
     }
 
-    if saw_send_message_tool.load(Ordering::SeqCst) {
+    let sent_texts = sent_texts.lock().map(|s| s.clone()).unwrap_or_default();
+    let repeats_sent_text = !sent_texts.is_empty()
+        && crate::channels::event_tap::reply_repeats_sent_text(&response, &sent_texts);
+    if repeats_sent_text {
         if !response.is_empty() {
             info!(
                 target: "web",
                 chat_id,
-                "Web: suppressing final response storage because send_message already delivered output"
+                "Web: not storing the final response again: send_message already delivered the same text"
             );
         }
     } else if !response.is_empty() {
@@ -371,10 +429,27 @@ pub(crate) async fn send_and_store_response_with_events(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
 
+    // Usage footer (`usage_footer` / `channels.web.usage_footer`): the web
+    // console renders it under the reply instead of in the text.
+    let usage = microclaw::engine::budget::turn_footer(
+        &state.app_state.config,
+        state.app_state.db.clone(),
+        "web",
+        chat_id,
+        usage_watermark,
+    )
+    .await
+    .map(|(footer, totals)| {
+        let mut value = totals.to_json();
+        value["footer"] = json!(footer);
+        value
+    });
+
     Ok(Json(json!({
         "ok": true,
         "session_key": session_key,
         "chat_id": chat_id,
         "response": response,
+        "usage": usage,
     })))
 }

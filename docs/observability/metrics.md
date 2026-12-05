@@ -4,9 +4,9 @@ For architecture and extension design, see [architecture.md](./architecture.md).
 
 ## Endpoints
 
-- `GET /api/metrics`: current counters/gauges snapshot.
-- `GET /api/metrics/summary`: SLO-oriented summary contract plus derived reliability summary.
-- `GET /api/metrics/history?minutes=1440&limit=2000`: persisted timeline from SQLite.
+- `GET /api/v1/metrics`: current counters/gauges snapshot.
+- `GET /api/v1/metrics/summary`: SLO-oriented summary contract plus derived reliability summary.
+- `GET /api/v1/metrics/history?minutes=1440&limit=2000`: persisted timeline from SQLite.
 
 ## Fields
 
@@ -26,9 +26,9 @@ For architecture and extension design, see [architecture.md](./architecture.md).
 - `mcp_circuit_open_rejections`
 - `active_sessions`
 
-## SLO Contract (`/api/metrics/summary`)
+## SLO Contract (`/api/v1/metrics/summary`)
 
-`/api/metrics/summary` returns an explicit SLO block:
+`/api/v1/metrics/summary` returns an explicit SLO block:
 
 - `slo.request_success_rate`:
   - `value` from `request_ok / (request_ok + request_error)` over current process lifetime
@@ -74,10 +74,10 @@ channels:
 
 ## Typical Queries
 
-- Traffic last 24h: `/api/metrics/history?minutes=1440`
-- High-load short window: `/api/metrics/history?minutes=60&limit=3600`
+- Traffic last 24h: `/api/v1/metrics/history?minutes=1440`
+- High-load short window: `/api/v1/metrics/history?minutes=60&limit=3600`
 
-`/api/metrics/summary` derived fields:
+`/api/v1/metrics/summary` derived fields:
 - `summary.mcp_rejections_total`
 - `summary.mcp_rejection_ratio`
 
@@ -100,10 +100,9 @@ observability:
   otlp_endpoint: "http://127.0.0.1:4318/v1/metrics"
   service_name: "microclaw"
   otlp_export_interval_seconds: 15
-  otlp_queue_capacity: 256
-  otlp_retry_max_attempts: 3
-  otlp_retry_base_ms: 500
 ```
+
+Snapshots are recorded as deltas into OpenTelemetry SDK instruments; a periodic reader exports them every `otlp_export_interval_seconds` (1-300, default 15). Extra request headers go in `otlp_headers`.
 
 ### Tracing Export (Langfuse)
 
@@ -119,18 +118,12 @@ observability:
 
 When enabled, the following spans are generated:
 - `agent_run`: The root span for a complete agent request/turn.
-  - Attributes: `chat_id`, `model`, `usage.input_tokens`, `usage.output_tokens`, `microclaw.tool_calls`, etc.
+  - Attributes: `chat_id`, `channel`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `microclaw.tool_calls`, `microclaw.tool_errors`, etc.
 - `llm_generation`: Represents a call to the LLM provider.
-  - Attributes: `system_prompt`, `messages` (context), `output` (response), token usage.
+  - Attributes: `input` (system prompt and messages, truncated), `output` (response), token usage.
 - `tool_execution`: Represents a tool call.
-  - Attributes: `tool.name`, `tool.input`, `tool.output`.
+  - Attributes: `tool.name`, `input`, `output`.
 
 This integration automatically handles authentication and OTLP endpoint construction for Langfuse.
 
-Retry/backoff behavior:
-
-- exporter uses bounded async queue (`otlp_queue_capacity`)
-- when queue is full, latest snapshot enqueue fails and is dropped with warning log
-- each queued snapshot retries with exponential backoff
-- delay progression: `otlp_retry_base_ms` -> doubled per retry -> capped by `otlp_retry_max_ms`
-- max retry rounds: `otlp_retry_max_attempts`
+Without Langfuse keys, set `otlp_tracing_endpoint` to send the same spans to any OTLP/HTTP collector. The span batch queue is tuned with `otlp_tracing_max_queue_size` (default 8192), `otlp_tracing_max_export_batch_size` (default 512) and `otlp_tracing_scheduled_delay_ms` (default 5000).

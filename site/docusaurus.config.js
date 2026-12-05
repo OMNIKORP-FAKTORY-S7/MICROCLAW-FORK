@@ -11,13 +11,25 @@ import {themes as prismThemes} from 'prism-react-renderer';
 /** @type {import('@docusaurus/types').Config} */
 const config = {
   title: 'MicroClaw',
-  tagline: 'One Rust agent engine for MicroClaw Server, MicroClaw Code, and your own apps.',
+  tagline: 'One Rust agent engine for MicroClaw Server and your own apps.',
   favicon: 'img/favicon.ico',
 
   // Future flags, see https://docusaurus.io/docs/api/docusaurus-config#future
   future: {
     v4: true, // Improve compatibility with the upcoming Docusaurus v4
   },
+
+  // `future.v4` switches the MDX 1 compatibility options off. Keep explicit heading ids
+  // (`### Title {#id}`): the Server prints links to them, for example
+  // https://microclaw.org/docs/upgrade-1.0#default-password, so the anchors must not
+  // depend on the wording of a heading.
+  markdown: {
+    mermaid: true,
+    mdx1Compat: {
+      headingIds: true,
+    },
+  },
+  themes: ['@docusaurus/theme-mermaid'],
 
   url: 'https://microclaw.org',
   baseUrl: '/',

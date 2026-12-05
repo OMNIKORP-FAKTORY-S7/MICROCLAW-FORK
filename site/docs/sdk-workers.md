@@ -16,7 +16,7 @@ capacity.
 `LocalWorker` executes against an in-process Runtime. It reports active and
 queued work, labels, capacity, health, and draining state. During shutdown:
 
-1. mark the Worker as draining;
+1. mark the Worker as draining with `begin_drain()`;
 2. stop submitting new runs;
 3. call `wait_for_idle()`;
 4. stop the process after active work reaches a terminal state.
@@ -26,28 +26,46 @@ Submissions made while draining or unavailable return an explicit
 
 ## Remote Worker
 
-Enable the transport without the full Agent Engine using `remote-worker`, or
-use `full`, which already includes it:
+Enable the transport without the Agent Engine using `remote-worker`, or
+use `full`, which includes it:
 
 ```toml
-microclaw-sdk = {
-  version = "0.31.0",
-  default-features = false,
-  features = ["standard", "remote-worker"]
-}
+microclaw = { version = "1.8.3", default-features = false, features = ["runtime", "remote-worker"] }
+```
+
+A process that *executes* the work hosts a Worker around a runtime that has
+the engine (`features = ["standard", "remote-worker"]`):
+
+```rust
+use microclaw::{LocalWorker, WorkerHost};
+
+let worker = LocalWorker::new(microclaw.runtime().clone(), "worker-1", "Build worker");
+let listener = tokio::net::TcpListener::bind("0.0.0.0:7700").await?;
+WorkerHost::new(worker).bearer_token(token).serve(listener).await?;
+```
+
+A process that *submits* work connects to it and gets the same `RunHandle`:
+
+```rust
+use microclaw::{AgentProfile, RemoteWorker, RunRequest, WebSocketWorkerTransport, Worker};
+
+let transport = WebSocketWorkerTransport::new("ws://worker.internal:7700").bearer_token(token);
+let worker = RemoteWorker::connect(transport).await?;
+let run = worker.submit(AgentProfile::new("assistant"), RunRequest::new("hello")).await?;
 ```
 
 `WebSocketWorkerTransport` connects an SDK client to an authenticated
 `WorkerHost`. Both sides exchange versioned `WorkerCommand` and `WorkerFrame`
-messages. Validate `WORKER_PROTOCOL_VERSION` during connection setup and reject
-incompatible peers explicitly.
+messages. Every message carries `WORKER_PROTOCOL_VERSION`; both sides check it
+and answer a message from an incompatible peer with an error.
 
-Configure bounded reconnect behavior when the default three attempts and
-incremental 250 ms backoff do not fit the host:
+Configure bounded reconnect behavior when the default (three attempts, waiting
+250 ms before the first, 500 ms before the second, 750 ms before the third)
+does not fit the host:
 
 ```rust
 use std::time::Duration;
-use microclaw_sdk::{RemoteWorker, RemoteWorkerOptions};
+use microclaw::{RemoteWorker, RemoteWorkerOptions};
 
 let options = RemoteWorkerOptions::default()
     .max_reconnect_attempts(5)
@@ -70,7 +88,8 @@ the missing event range was delivered.
 ## Deployment checklist
 
 - authenticate every Worker connection;
-- use TLS at the deployment edge;
+- use TLS at the deployment edge: `WorkerHost` serves plain WebSocket, and the
+  client transport accepts `wss://` URLs;
 - set capacity based on model and tool workload, not socket count;
 - propagate cancellation and approval decisions;
 - monitor health, queue depth, reconnects, and expired replay requests;
